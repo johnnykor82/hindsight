@@ -714,6 +714,9 @@ ENV_RERANKER_LITELLM_MODEL = "HINDSIGHT_API_RERANKER_LITELLM_MODEL"
 ENV_RERANKER_LITELLM_MAX_TOKENS_PER_DOC = "HINDSIGHT_API_RERANKER_LITELLM_MAX_TOKENS_PER_DOC"
 # Provider-agnostic per-candidate truncation cap (tokens, see ENV_TOKENIZER_ENCODING).
 ENV_RERANKER_MAX_TOKENS_PER_CANDIDATE = "HINDSIGHT_API_RERANKER_MAX_TOKENS_PER_CANDIDATE"
+# Provider-agnostic rerank batch size: split each rerank call into chunks of at most
+# this many (query, document) pairs and dispatch the chunks in parallel. 0 = off.
+ENV_RERANKER_BATCH_SIZE = "HINDSIGHT_API_RERANKER_BATCH_SIZE"
 
 # LiteLLM SDK configuration (direct API access, no proxy needed)
 ENV_EMBEDDINGS_LITELLM_SDK_API_KEY = "HINDSIGHT_API_EMBEDDINGS_LITELLM_SDK_API_KEY"
@@ -1962,6 +1965,8 @@ DEFAULT_RERANKER_LITELLM_MODEL = "cohere/rerank-english-v3.0"
 # set it to the model's context window (or lower, to bound request size on a CPU-only
 # rerank server).
 DEFAULT_RERANKER_MAX_TOKENS_PER_CANDIDATE: int | None = None
+# 0 = off: one backend call for all pairs. >0: chunk into parallel backend calls.
+DEFAULT_RERANKER_BATCH_SIZE = 0
 
 # LiteLLM SDK defaults
 DEFAULT_EMBEDDINGS_LITELLM_SDK_MODEL = "cohere/embed-english-v3.0"
@@ -4122,6 +4127,7 @@ class HindsightConfig:
     reranker_provider: str
     # Provider-agnostic per-candidate token cap; None disables truncation.
     reranker_max_tokens_per_candidate: int | None
+    reranker_batch_size: int
     reranker_send_bank_as_header: bool
     reranker_local_model: str
     reranker_local_force_cpu: bool
@@ -5828,6 +5834,9 @@ class HindsightConfig:
                 or os.getenv(ENV_RERANKER_LITELLM_MAX_TOKENS_PER_DOC)
             )
             else DEFAULT_RERANKER_MAX_TOKENS_PER_CANDIDATE,
+            reranker_batch_size=int(
+                os.getenv(ENV_RERANKER_BATCH_SIZE, str(DEFAULT_RERANKER_BATCH_SIZE))
+            ),
             reranker_send_bank_as_header=os.getenv(
                 ENV_RERANKER_SEND_BANK_AS_HEADER,
                 str(DEFAULT_RERANKER_SEND_BANK_AS_HEADER),

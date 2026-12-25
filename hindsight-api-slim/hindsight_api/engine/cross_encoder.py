@@ -203,6 +203,13 @@ class CrossEncoderModel(ABC):
     # base class for the same reason as retry_policy, so every provider honors it.
     max_tokens_per_candidate: int | None = None
 
+    # Split each rerank call into chunks of at most this many (query, document) pairs and
+    # dispatch the chunks as parallel backend calls; 0 (default) sends all pairs in one call.
+    # Set by create_cross_encoder from the generic config; lives on the base class so every
+    # provider honors it. The backend serializes the model work and frees memory between
+    # requests, so parallel chunks do not raise peak backend load.
+    rerank_batch_size: int = 0
+
     # Whether predict() traces itself as one ``rerank`` row. Off for a backend that makes
     # no model call (rrf), wraps backends that trace themselves (the failover chain), or
     # traces each decision-model request it makes instead.
@@ -211,6 +218,10 @@ class CrossEncoderModel(ABC):
     async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         """
         Score query-document pairs for relevance, retrying transient failures.
+
+        When ``rerank_batch_size`` > 0 the pairs are split into chunks of that size and the
+        chunks are dispatched as parallel backend calls, so a large candidate pool does not
+        become one giant request. 0 (default) keeps the historical single-call behavior.
 
         Args:
             pairs: List of (query, document) tuples to score
@@ -222,15 +233,33 @@ class CrossEncoderModel(ABC):
             docs = _truncate_docs_to_tokens([doc for _, doc in pairs], self.max_tokens_per_candidate)
             pairs = [(query, doc) for (query, _), doc in zip(pairs, docs)]
         if not self.traces_calls:
-            return await self._predict_with_retry(pairs)
+            return await self._predict_dispatch(pairs)
         return await trace_model_call(
             self,
             RERANK_SCOPE,
             len(pairs),
-            lambda: self._predict_with_retry(pairs),
+            lambda: self._predict_dispatch(pairs),
             request={"queries": list(dict.fromkeys(q for q, _ in pairs)), "documents": [d for _, d in pairs]},
             output_of=lambda scores: {"scores": [float(score) for score in scores]},
         )
+
+    async def _predict_dispatch(self, pairs: list[tuple[str, str]]) -> list[float]:
+        """Run one backend call, or parallel chunks when ``rerank_batch_size`` > 0.
+
+        Chunks are contiguous slices of ``pairs``; the per-chunk scores are concatenated in
+        order, so the result stays aligned to the input pairs. Each chunk keeps its own retry
+        budget (``_predict_with_retry``). ``rerank_batch_size`` 0 (default) sends everything in
+        one call -- the historical behavior.
+        """
+        bs = self.rerank_batch_size
+        if not bs or bs <= 0 or len(pairs) <= bs:
+            return await self._predict_with_retry(pairs)
+        chunks = [pairs[i : i + bs] for i in range(0, len(pairs), bs)]
+        results = await asyncio.gather(*[self._predict_with_retry(chunk) for chunk in chunks])
+        merged: list[float] = []
+        for scores in results:
+            merged.extend(scores)
+        return merged
 
     async def _predict_with_retry(self, pairs: list[tuple[str, str]]) -> list[float]:
         if self.retry_policy is None:
@@ -2447,6 +2476,9 @@ def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
     """
     encoder = _create_cross_encoder_backend(member)
     encoder.max_tokens_per_candidate = member.max_tokens_per_candidate
+    from ..config import get_config  # local import: avoids a module-load cycle
+
+    encoder.rerank_batch_size = get_config().reranker_batch_size
     if member.provider.lower() not in _RERANKER_PROVIDERS_WITHOUT_RETRY:
         encoder.retry_policy = reranker_retry_policy()
     return encoder
