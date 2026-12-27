@@ -144,6 +144,24 @@ async def _run_batches_in_executor(
         raise
 
 
+# Process-wide cap semaphore for chunk dispatch (``rerank_max_concurrent`` > 0), created
+# lazily on the first chunked dispatch and rebuilt when the cap changes. Module-level
+# because the contract is process-wide: shared across all recalls and all encoder
+# instances, not per ``predict()`` call. CrossLoopSemaphore, not asyncio.Semaphore: this
+# state outlives any single event loop, and an asyncio.Semaphore would bind to whichever
+# loop first waits on it (same reasoning as RemoteTEICrossEncoder._global_semaphore).
+_chunk_dispatch_semaphore: CrossLoopSemaphore | None = None
+_chunk_dispatch_capacity: int = 0
+
+
+def _shared_chunk_semaphore(capacity: int) -> CrossLoopSemaphore:
+    global _chunk_dispatch_semaphore, _chunk_dispatch_capacity
+    if _chunk_dispatch_semaphore is None or _chunk_dispatch_capacity != capacity:
+        _chunk_dispatch_semaphore = CrossLoopSemaphore(capacity)
+        _chunk_dispatch_capacity = capacity
+    return _chunk_dispatch_semaphore
+
+
 class CrossEncoderModel(ABC):
     """
     Abstract base class for cross-encoder reranking.
@@ -210,6 +228,14 @@ class CrossEncoderModel(ABC):
     # requests, so parallel chunks do not raise peak backend load.
     rerank_batch_size: int = 0
 
+    # Process-wide cap on how many chunk requests may be in flight at once, across all
+    # concurrent recalls and all encoder instances. 0 (default) keeps the HEAD behavior:
+    # chunks dispatch concurrently with no cap and no queueing. >0: each chunk acquires a
+    # slot of one shared semaphore before its backend call; chunks beyond the cap wait.
+    # Set by create_cross_encoder from the generic config; lives on the base class so
+    # every provider honors it.
+    rerank_max_concurrent: int = 0
+
     # Whether predict() traces itself as one ``rerank`` row. Off for a backend that makes
     # no model call (rrf), wraps backends that trace themselves (the failover chain), or
     # traces each decision-model request it makes instead.
@@ -249,13 +275,28 @@ class CrossEncoderModel(ABC):
         Chunks are contiguous slices of ``pairs``; the per-chunk scores are concatenated in
         order, so the result stays aligned to the input pairs. Each chunk keeps its own retry
         budget (``_predict_with_retry``). ``rerank_batch_size`` 0 (default) sends everything in
-        one call -- the historical behavior.
+        one call -- the historical behavior. An empty pair list returns ``[]`` without a
+        backend call. With ``rerank_max_concurrent`` > 0 the chunks share one process-wide
+        semaphore: at most that many chunk requests are in flight across all recalls, and
+        the rest wait for a free slot.
         """
+        if not pairs:
+            return []
         bs = self.rerank_batch_size
         if not bs or bs <= 0 or len(pairs) <= bs:
             return await self._predict_with_retry(pairs)
         chunks = [pairs[i : i + bs] for i in range(0, len(pairs), bs)]
-        results = await asyncio.gather(*[self._predict_with_retry(chunk) for chunk in chunks])
+        # Cap off (default): dispatch exactly as before — no semaphore, no queueing. The
+        # shared state is only created when a cap is actually configured.
+        semaphore = _shared_chunk_semaphore(self.rerank_max_concurrent) if self.rerank_max_concurrent > 0 else None
+
+        async def bounded(chunk: list[tuple[str, str]]) -> list[float]:
+            if semaphore is None:
+                return await self._predict_with_retry(chunk)
+            async with semaphore:
+                return await self._predict_with_retry(chunk)
+
+        results = await asyncio.gather(*(bounded(chunk) for chunk in chunks))
         merged: list[float] = []
         for scores in results:
             merged.extend(scores)
@@ -2479,6 +2520,7 @@ def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
     from ..config import get_config  # local import: avoids a module-load cycle
 
     encoder.rerank_batch_size = get_config().reranker_batch_size
+    encoder.rerank_max_concurrent = get_config().reranker_max_concurrent
     if member.provider.lower() not in _RERANKER_PROVIDERS_WITHOUT_RETRY:
         encoder.retry_policy = reranker_retry_policy()
     return encoder

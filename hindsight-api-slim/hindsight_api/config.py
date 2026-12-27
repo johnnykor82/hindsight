@@ -717,6 +717,9 @@ ENV_RERANKER_MAX_TOKENS_PER_CANDIDATE = "HINDSIGHT_API_RERANKER_MAX_TOKENS_PER_C
 # Provider-agnostic rerank batch size: split each rerank call into chunks of at most
 # this many (query, document) pairs and dispatch the chunks in parallel. 0 = off.
 ENV_RERANKER_BATCH_SIZE = "HINDSIGHT_API_RERANKER_BATCH_SIZE"
+# Provider-agnostic cap on how many rerank chunk requests may be in flight process-wide,
+# across all concurrent recalls. 0 = cap off (HEAD behavior).
+ENV_RERANKER_MAX_CONCURRENT = "HINDSIGHT_API_RERANKER_MAX_CONCURRENT"
 
 # LiteLLM SDK configuration (direct API access, no proxy needed)
 ENV_EMBEDDINGS_LITELLM_SDK_API_KEY = "HINDSIGHT_API_EMBEDDINGS_LITELLM_SDK_API_KEY"
@@ -1967,6 +1970,10 @@ DEFAULT_RERANKER_LITELLM_MODEL = "cohere/rerank-english-v3.0"
 DEFAULT_RERANKER_MAX_TOKENS_PER_CANDIDATE: int | None = None
 # 0 = off: one backend call for all pairs. >0: chunk into parallel backend calls.
 DEFAULT_RERANKER_BATCH_SIZE = 0
+# 0 = cap off: chunk dispatch is unbounded (HEAD behavior). >0: process-wide cap on
+# concurrent chunk requests. Production may set a local override (e.g. 8); the code
+# default stays off.
+DEFAULT_RERANKER_MAX_CONCURRENT = 0
 
 # LiteLLM SDK defaults
 DEFAULT_EMBEDDINGS_LITELLM_SDK_MODEL = "cohere/embed-english-v3.0"
@@ -4128,6 +4135,7 @@ class HindsightConfig:
     # Provider-agnostic per-candidate token cap; None disables truncation.
     reranker_max_tokens_per_candidate: int | None
     reranker_batch_size: int
+    reranker_max_concurrent: int
     reranker_send_bank_as_header: bool
     reranker_local_model: str
     reranker_local_force_cpu: bool
@@ -5366,6 +5374,14 @@ class HindsightConfig:
             ENV_LLM_TEMPERATURE_CONSOLIDATION, DEFAULT_LLM_TEMPERATURE_CONSOLIDATION
         )
 
+        # Validated up front: a negative concurrency cap is a config error, and failing
+        # fast here rejects it at startup (non-integer likewise, via int()). 0 = cap off.
+        reranker_max_concurrent = int(os.getenv(ENV_RERANKER_MAX_CONCURRENT, str(DEFAULT_RERANKER_MAX_CONCURRENT)))
+        if reranker_max_concurrent < 0:
+            raise ValueError(
+                f"{ENV_RERANKER_MAX_CONCURRENT} must be >= 0 (0 disables the cap), got {reranker_max_concurrent}"
+            )
+
         config = cls(
             # Database
             # `.lower()` returns a plain `str`; the field declares the two backends it accepts,
@@ -5834,9 +5850,8 @@ class HindsightConfig:
                 or os.getenv(ENV_RERANKER_LITELLM_MAX_TOKENS_PER_DOC)
             )
             else DEFAULT_RERANKER_MAX_TOKENS_PER_CANDIDATE,
-            reranker_batch_size=int(
-                os.getenv(ENV_RERANKER_BATCH_SIZE, str(DEFAULT_RERANKER_BATCH_SIZE))
-            ),
+            reranker_batch_size=int(os.getenv(ENV_RERANKER_BATCH_SIZE, str(DEFAULT_RERANKER_BATCH_SIZE))),
+            reranker_max_concurrent=reranker_max_concurrent,
             reranker_send_bank_as_header=os.getenv(
                 ENV_RERANKER_SEND_BANK_AS_HEADER,
                 str(DEFAULT_RERANKER_SEND_BANK_AS_HEADER),
